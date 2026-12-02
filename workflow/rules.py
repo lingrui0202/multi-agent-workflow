@@ -616,19 +616,30 @@ def _gate_g2(state, cfg):
                              reason_code=None if ok else "unregistered_field", waiting=not ok))
 
     # G2.candidates：引用了 ≥1 个候选方向且 id 都能对上
+    # 流程模板若跳过 S1（群体讨论），就没有「候选方向」这个概念，
+    # 这条判据不适用——不能拿没发生过的阶段去卡人。
+    discussed = "S1" in ((_dict(state.get("workflow")).get("stages")) or ("S0", "S1"))
     plan_candidates = [item for item in _list(content.get("candidates")) if isinstance(item, dict)]
     known = _ids(_list(state.get("candidates")))
     referenced = [_text(item.get("id")) for item in plan_candidates if _text(item.get("id"))]
     unknown = [item for item in referenced if item not in known]
-    ok = bool(referenced) and not unknown
-    checks.append(_check(
-        "G2.candidates", "方案引用了候选方向", ok, "count",
-        f"plan_candidates={len(referenced)} known={len(known)} unknown={_show(unknown)}"
-        + ("" if referenced else "（方案未引用任何候选方向）"),
-        "在方案里引用已登记的候选方向 id",
-        detail={"referenced": len(referenced), "unknown": unknown},
-        reason_code=None if ok else ("unknown_source" if unknown else "missing_artifact"),
-        waiting=not referenced))
+    if not discussed:
+        checks.append(_check(
+            "G2.candidates", "方案引用了候选方向", True, "count",
+            f"本流程无群体讨论阶段（stages={_show(_dict(state.get('workflow')).get('stages') or [])}），"
+            f"候选方向判据不适用；plan_candidates={len(referenced)}",
+            detail={"applicable": False, "referenced": len(referenced)},
+            reason_code=None))
+    else:
+        ok = bool(referenced) and not unknown
+        checks.append(_check(
+            "G2.candidates", "方案引用了候选方向", ok, "count",
+            f"plan_candidates={len(referenced)} known={len(known)} unknown={_show(unknown)}"
+            + ("" if referenced else "（方案未引用任何候选方向）"),
+            "在方案里引用已登记的候选方向 id",
+            detail={"referenced": len(referenced), "unknown": unknown},
+            reason_code=None if ok else ("unknown_source" if unknown else "missing_artifact"),
+            waiting=not referenced))
 
     # G2.comparability：候选 ≥2 且 approach 说明了保留/放弃理由
     min_candidates = int(_number(cfg.get("min_candidates"), 2))
@@ -636,22 +647,33 @@ def _gate_g2(state, cfg):
     approach = _text(content.get("approach"))
     mentions = any(word in approach for word in ("保留", "放弃"))
     candidate_count = len(_list(state.get("candidates")))
-    ok = candidate_count >= min_candidates and mentions and len(approach) >= min_chars
-    reason = []
-    if candidate_count < min_candidates:
-        reason.append(f"候选 {candidate_count} 个 < {min_candidates}")
-    if not mentions:
-        reason.append("approach 未说明保留/放弃理由")
-    if len(approach) < min_chars:
-        reason.append(f"approach {len(approach)} 字 < {min_chars}")
-    checks.append(_check(
-        "G2.comparability", "候选方向可比较且说明了取舍理由", ok, "fact",
-        f"candidates={candidate_count} >= {min_candidates} approach_len={len(approach)} "
-        f"保留/放弃={'有' if mentions else '无'}"
-        + (f"（{'；'.join(reason)}）" if reason else ""),
-        "在方案的 approach 中写明保留或放弃了哪些候选方向及理由",
-        detail={"candidates": candidate_count, "approach_len": len(approach), "mentions": mentions},
-        reason_code=None if ok else "plan_not_comparable"))
+    if not discussed:
+        # 没有讨论阶段就没有「比较取舍」，只核对方案本身说清了做法。
+        ok = len(approach) >= min_chars
+        checks.append(_check(
+            "G2.comparability", "方案说明了做法与取舍", ok, "fact",
+            f"candidates=0（本流程无讨论阶段，不适用）approach_len={len(approach)}"
+            + ("" if ok else f"（approach {len(approach)} 字 < {min_chars}）"),
+            "在 approach 中写清打算怎么做",
+            detail={"applicable": False, "approach_len": len(approach)},
+            reason_code=None if ok else "plan_not_comparable"))
+    else:
+        ok = candidate_count >= min_candidates and mentions and len(approach) >= min_chars
+        reason = []
+        if candidate_count < min_candidates:
+            reason.append(f"候选 {candidate_count} 个 < {min_candidates}")
+        if not mentions:
+            reason.append("approach 未说明保留/放弃理由")
+        if len(approach) < min_chars:
+            reason.append(f"approach {len(approach)} 字 < {min_chars}")
+        checks.append(_check(
+            "G2.comparability", "候选方向可比较且说明了取舍理由", ok, "fact",
+            f"candidates={candidate_count} >= {min_candidates} approach_len={len(approach)} "
+            f"保留/放弃={'有' if mentions else '无'}"
+            + (f"（{'；'.join(reason)}）" if reason else ""),
+            "在方案的 approach 中写明保留或放弃了哪些候选方向及理由",
+            detail={"candidates": candidate_count, "approach_len": len(approach), "mentions": mentions},
+            reason_code=None if ok else "plan_not_comparable"))
 
     # G2.risks_validation：风险与验证各 ≥1
     risks = [item for item in _list(content.get("risks")) if _text(item)]

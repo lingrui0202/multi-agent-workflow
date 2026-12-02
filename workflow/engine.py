@@ -38,10 +38,19 @@ TERMINAL = {"completed", "cancelled"}
 # 需要人工操作、不能由 advance 驱动的节点（契约 §5）。
 HUMAN_NODES = {"N02", "N09", "N15", "DEV-A"}
 
+# 阶段被流程模板裁掉时，顺延进去的入口节点。
+STAGE_ENTRY = {
+    "S0": "N01", "S1": "N04", "S2": "N12", "S3": "N13",
+    "S4": "N14", "S5": "N15", "DEV": "DEV-C",
+}
+PHASE_ORDER = ("S0", "S1", "S2", "S3", "S4", "S5", "DEV")
+
 # 操作 → 能力（契约 §4 CAPABILITIES）。人工节点按所在节点细分，见 _authorize。
 ACTION_CAPABILITY = {
     "advance": "advance", "retry": "retry", "pause": "pause", "resume": "resume",
     "return": "return", "cancel": "advance", "resolve_objection": "resolve_fact",
+    # 补签与签收是同一项能力：只有主持人能补。
+    "signoff_rest": "signoff_hitl3",
 }
 # 人工确认按节点区分能力：定题 / 价值裁决 / 签收 / 交付验收。
 APPROVE_CAPABILITY = {
@@ -160,16 +169,29 @@ class WorkflowEngine:
         keys = ("id", "title", "idea", "version", "stage", "node", "status", "created_at", "updated_at")
         return [{key: state[key] for key in keys} for state in self.store.list_runs()]
 
-    def create_run(self, title, idea):
+    def create_run(self, title, idea, template_id=None):
         try:
             idea = required_text(idea, "议题", 12000)
             title = required_text(title or idea[:40], "标题", 120)
         except InvalidOutput as exc:
             raise WorkflowError(str(exc), code="invalid_run") from None
+        # 作业三：同一套工作台要能在不同项目类型下用不同的流程，
+        # 这里按选中的模板裁剪阶段、轮次上限与同意阈值。
+        from . import workflows
+
+        template = workflows.get(template_id)
         state = {
             "id": uuid4().hex[:12], "title": title, "idea": idea, "version": 0, "created_at": utcnow(),
             "stage": "S0", "node": "N01", "status": "ready", "waiting": None, "error": None,
-            "round": 1, "max_rounds": MAX_ROUNDS, "support_threshold": SUPPORT_THRESHOLD,
+            "round": 1, "max_rounds": template["discussion_rounds"],
+            "support_threshold": template["support_threshold"],
+            "workflow": {
+                "id": template["id"], "label": template["label"],
+                "stages": list(template["stages"]), "gates": list(template["gates"]),
+                "requires_signoff": template["requires_signoff"],
+                "fallback": template.get("fallback", False),
+                "requested": template.get("requested"),
+            },
             "artifacts": [], "proposals": [], "claims": [], "stances": [], "objections": [], "gates": [],
             "attempts": [], "decisions": [], "candidates": [], "proposal_release": False,
             # 契约 §3 G1：点名席位必须可核对，否则「缺席不从分母移除」无从验证。
@@ -178,7 +200,10 @@ class WorkflowEngine:
             "confirmations": [],
             "budget": {"max_calls": None, "max_tokens": None},
         }
-        self.store.append(state, "run.created", "新建工作流", {"to_node": "N01", "status": "ready"})
+        self.store.append(state, "run.created", "新建工作流", {
+            "to_node": "N01", "status": "ready",
+            "workflow": state["workflow"]["id"], "stages": state["workflow"]["stages"],
+        })
         return self.get_run(state["id"])
 
     def get_run(self, run_id, at=None):
@@ -247,6 +272,9 @@ class WorkflowEngine:
             return ["retry", "return", "cancel"]
         if status == "waiting_human":
             return ["approve", "return", "pause", "cancel"]
+        if status == "partial":
+            # 契约 §5 O6：部分签收后只能补签或退回，不能直接推进。
+            return ["signoff_rest", "return", "pause", "cancel"]
         if status == "blocked":
             choices = ["return", "pause", "cancel"]
             if node == "N08" and any(self._open_nonvalue(objection) for objection in state["objections"]):
@@ -357,6 +385,8 @@ class WorkflowEngine:
             self.store.append(state, "run.cancelled", "运行已结束", {"note": note}, **receipt)
         elif action == "approve":
             self._approve(state, note or "确认当前版本与范围", receipt, scope=scope, scope_items=scope_items)
+        elif action == "signoff_rest":
+            self._signoff_rest(state, note, receipt)
         elif action == "return":
             self._return(state, note, receipt)
         elif action == "resolve_objection":
@@ -371,6 +401,39 @@ class WorkflowEngine:
             cause=f"move:{before['node']}->{node}",
             **receipt,
         )
+
+    def _goto(self, state, stage, node, status="ready", waiting=None, title=None, details=None, event_type="node.completed", **receipt):
+        """进入某个阶段；该阶段被流程模板裁掉时，顺延到下一个启用的阶段。
+
+        作业三「可定制」的落点：模板没列出的阶段不执行、不开门禁。
+        这里只做「顺延」，阶段本身的语义一律不变。
+        """
+        from . import workflows
+
+        template = state.get("workflow") or {}
+        target_stage, target_node = stage, node
+        skipped = []
+        guard = 0
+        while not workflows.accepts(template, target_stage) and guard < len(PHASE_ORDER):
+            guard += 1
+            skipped.append(target_stage)
+            index = PHASE_ORDER.index(target_stage)
+            if index + 1 >= len(PHASE_ORDER):
+                # 模板到最后一个启用的阶段就到头了（例如 explore 不进 DEV）：
+                # 这是「按设计跑完」，不是错误，正常收尾。
+                state.update(status="completed", waiting=None, error=None)
+                self._emit(state, "run.completed", "按流程模板完成", {
+                    "skipped": skipped, "template": template.get("id"),
+                    "ended_at": target_stage,
+                })
+                return
+            target_stage = PHASE_ORDER[index + 1]
+            target_node = STAGE_ENTRY[target_stage]
+        if skipped:
+            details = {**(details or {}), "skipped_stages": skipped,
+                       "template": template.get("id")}
+        self._move(state, target_stage, target_node, status=status, waiting=waiting,
+                   title=title, details=details, event_type=event_type, **receipt)
 
     def _artifact(self, state, kind, title, data, node=None):
         artifact = {
@@ -394,7 +457,14 @@ class WorkflowEngine:
         from . import rules
 
         try:
-            result = rules.evaluate(gate_id, {"state": state, "rule_config": rules.rule_config(), "actor": None})
+            config = rules.rule_config()
+            # 流程模板的轮次/阈值要真正生效：把它们注入这一次求值的规则配置，
+            # 而不是改全局默认值（那样会污染其它运行）。
+            if isinstance(state.get("support_threshold"), (int, float)):
+                config["support_threshold"] = state["support_threshold"]
+            if isinstance(state.get("max_rounds"), int):
+                config["max_rounds"] = state["max_rounds"]
+            result = rules.evaluate(gate_id, {"state": state, "rule_config": config, "actor": None})
         except Exception as exc:  # 门禁求值出问题时不能把整个流程打崩
             result = {
                 "id": gate_id, "gate_id": gate_id, "rule_version": "unknown",
@@ -683,7 +753,7 @@ class WorkflowEngine:
         self._artifact(state, "brief_baseline", "已冻结的议题简报", {**draft["content"], "source_id": draft["id"]})
         # G0 在这里求值：此时 HITL-1 的确认记录已经存在，结论才有意义。
         gate = self._gate(state, "G0")
-        self._move(state, "S1", "N04", title="冻结简报，准备四席独立提案",
+        self._goto(state, "S1", "N04", title="冻结简报，准备四席独立提案",
                    details={"seats": list(SEATS), "gate": gate}, event_type="gate.checked")
 
     def _propose(self, state):
@@ -836,17 +906,12 @@ class WorkflowEngine:
     def _check_consensus(self, state):
         stances = {item["role"]: item["stance"] for item in state["stances"] if item["round"] == state["round"]}
         support_count = sum(stances.get(role) == "support" for role in SEATS)
-        gate = self._gate(state, "G1", [
-            ("四份独立提案已汇合", state["proposal_release"]),
-            ("至少两个候选方向可比较", len(state["candidates"]) >= 2),
-            ("没有尚未解决的阻塞异议", not self._blocking(state)),
-            ("所有必需席位均已表态", set(SEATS) <= stances.keys()),
-            ("有效赞同达到 80%", support_count / len(SEATS) >= SUPPORT_THRESHOLD),
-            ("讨论轮次数在限制内", state["round"] <= MAX_ROUNDS),
-        ])
-        gate.update(support_count=support_count, seat_count=len(SEATS), threshold=SUPPORT_THRESHOLD)
+        # 判定一律来自 rules.evaluate，这里不再自带一份 checks（避免两份判据漂移）。
+        gate = self._gate(state, "G1")
+        gate.update(support_count=support_count, seat_count=len(SEATS),
+                    threshold=(state.get("workflow") or {}).get("support_threshold", SUPPORT_THRESHOLD))
         if gate["passed"]:
-            self._move(state, "S2", "N12", title="G1 通过，进入建设方案", details={"gate": gate}, event_type="gate.checked")
+            self._goto(state, "S2", "N12", title="G1 通过，进入建设方案", details={"gate": gate}, event_type="gate.checked")
         else:
             at_limit = state["round"] >= MAX_ROUNDS
             if at_limit:
@@ -869,8 +934,8 @@ class WorkflowEngine:
         plan.update(id="PLAN-1", candidates=candidates, risks=text_items(raw.get("risks"), "risks", 1),
                     validation=text_items(raw.get("validation"), "validation", 1))
         self._artifact(state, "plan", "建设方案", plan)
-        gate = self._gate(state, "G2", [("范围、路径和资源齐全", True), ("风险及验证方式已说明", True)])
-        self._move(state, "S3", "N13", title="G2 通过，提交方案评价", details={"gate": gate}, event_type="gate.checked")
+        gate = self._gate(state, "G2")
+        self._goto(state, "S3", "N13", title="G2 通过，提交方案评价", details={"gate": gate}, event_type="gate.checked")
 
     def _evaluate(self, state):
         plan = self._latest(state, "plan")
@@ -904,12 +969,9 @@ class WorkflowEngine:
             "plan_id": plan["id"], "constraint_violations": violations,
         }
         self._artifact(state, "evaluation", "独立评价与评分依据", evaluation)
-        gate = self._gate(state, "G3", [
-            ("产品、用户和技术评价均通过", passed), ("无已登记的硬约束违反", not violations),
-            ("无尚未解决的阻塞异议", not self._blocking(state)),
-        ])
+        gate = self._gate(state, "G3")
         if gate["passed"]:
-            self._move(state, "S4", "N14", title="G3 通过，形成需求规格", details={"gate": gate}, event_type="gate.checked")
+            self._goto(state, "S4", "N14", title="G3 通过，形成需求规格", details={"gate": gate}, event_type="gate.checked")
         else:
             self._move(state, "S3", "N13", "blocked", title="G3 未通过，等待退回方案", details={"gate": gate}, event_type="gate.checked")
 
@@ -940,16 +1002,25 @@ class WorkflowEngine:
 
     def _requirements(self, state):
         plan = self._latest(state, "plan")
+        # 流程模板可能裁掉 S3（多方评价），此时没有评价产物可用，
+        # 传 None 而不是崩掉——需求生成不该因为流程裁剪而失败。
+        evaluation = self._latest(state, "evaluation")
         raw = self._call(state, "recorder", "requirements", "将推荐方案写为可测试的需求，每条注明验收标准和来源标识。"
                          "如收到签收退回意见，按意见修订并遵守已确认的约束。", {
             "plan": deepcopy(plan["content"]), "claims": deepcopy(state["claims"]),
-            "evaluation": self._latest(state, "evaluation")["content"],
+            "evaluation": evaluation["content"] if evaluation else None,
             "revision_note": state.get("_spec_feedback", ""),
+            # 作业三：输入是设计规格。这里把用户原文带进去，需求条目才能真正体现项目内容。
+            "spec_text": state.get("idea", ""), "title": state.get("title", ""),
         }, "balanced")
         rows = raw.get("requirements")
         if not isinstance(rows, list) or not 1 <= len(rows) <= 20 or not all(isinstance(item, dict) for item in rows):
             raise InvalidOutput("需求规格需要包含可核验的条目")
+        # 流程模板可能裁掉 S1（群体讨论），此时没有 claim 可引用，
+        # 允许需求直接溯源到方案本身；否则「可追溯」这条会把合法流程卡死。
         known = {item["id"] for item in state["claims"]} | {plan["id"], plan["content"]["id"]}
+        if plan.get("id"):
+            known.add(plan["id"])
         clean = []
         for row in rows:
             source = required_text(row.get("source_id"), "source_id", 120)
@@ -962,16 +1033,37 @@ class WorkflowEngine:
             # 契约 §3 G4：未决项必须显式登记（可为空列表，"没写"和"没有"要能区分）。
             "unresolved": [],
         })
-        gate = self._gate(state, "G4", [("每条需求可追溯且可验收", True)])
-        self._move(state, "S5", "N15", "waiting_human", waiting={
+        gate = self._gate(state, "G4")
+        # 模板若不要求签收（例如探索验证型），规格出来就算完成，不开 HITL-3、不算 G5。
+        requires_signoff = (state.get("workflow") or {}).get("requires_signoff")
+        if requires_signoff is False:
+            state["waiting"] = None
+            state.update(status="completed", error=None)
+            self._emit(state, "run.completed", "规格已产出，按流程模板无需签收", {
+                "gate": gate, "artifact_id": draft["id"],
+                "template": (state.get("workflow") or {}).get("id"),
+            })
+            return
+        self._goto(state, "S5", "N15", "waiting_human", waiting={
             "id": "HITL-3", "title": "需求基线待签收", "description": "核对需求范围、验收标准和追溯依据。",
             "artifact_id": draft["id"],
         }, title="G4 通过，等待最终需求确认", details={"gate": gate}, event_type="gate.checked")
 
     def _decision(self, state, action, note, actor=None, **details):
+        # 身份要存成可追溯的 id（u-host），不能是「本地主持人」这种展示名——
+        # 审计与界面都拿 decisions[].actor 做身份追溯。
+        from . import permissions
+
+        identity, seat = "u-host", "host"
+        try:
+            who = permissions.normalize(actor)
+            identity, seat = who["id"], who["seat"]
+        except Exception:
+            # 身份无法归一（例如未传）时退回默认主持人，但字段仍是可用的 id。
+            pass
         decision = {"id": f"D-{len(state['decisions']) + 1}", "node": state["node"], "action": action,
                     "note": note, "timestamp": utcnow(), "version": state["version"],
-                    "actor": actor or "本地主持人", **details}
+                    "actor": identity, "seat": seat, **details}
         state["decisions"].append(decision)
         return decision
 
@@ -995,13 +1087,41 @@ class WorkflowEngine:
             spec = self._latest(state, "specification")
             # 契约 §3 G5：确认记录必须写明确认的是哪一版规格（spec_version）。
             decision["spec_version"] = spec["version"]
+            all_ids = [item["id"] for item in spec["content"].get("requirements", [])]
+            signed = [item for item in (scope_items or []) if isinstance(item, str)]
+            # 契约 §5 O6：部分签收只冻结被勾选的范围，剩下的留待补签。
+            if decision.get("scope") == "partial":
+                outside = [item for item in signed if item not in all_ids]
+                if not signed:
+                    raise WorkflowError("部分签收需要勾选具体需求条目。", 400, "invalid_scope")
+                if outside:
+                    raise WorkflowError(
+                        f"签收范围包含不存在的需求：{'、'.join(outside)}", 400, "invalid_scope")
+                remaining = [item for item in all_ids if item not in signed]
+                decision["scope_items"] = signed
+                baseline = self._artifact(state, "baseline", "已部分签收的需求基线（待补签）", {
+                    **deepcopy(spec["content"]),
+                    "requirements": [row for row in spec["content"]["requirements"] if row["id"] in signed],
+                    "source_id": spec["id"], "confirmation": decision,
+                    "signed_requirement_ids": signed, "pending_requirement_ids": remaining,
+                })
+                state["baseline_id"] = baseline["id"]
+                state["pending_requirements"] = remaining
+                self._move(state, "S5", "N15", "partial", waiting={
+                    "id": "HITL-3", "title": "需求基线待补签",
+                    "description": f"已签收 {len(signed)} 条，还有 {len(remaining)} 条待补签。",
+                    "artifact_id": baseline["id"],
+                }, title="已部分签收，剩余条目待补签",
+                    details={**details, "signed": signed, "pending": remaining},
+                    event_type="human.approved", **receipt)
+                return
             baseline = self._artifact(state, "baseline", "已签收的需求基线", {
                 **deepcopy(spec["content"]), "source_id": spec["id"], "confirmation": decision,
                 # 契约 §7：记录签收当时被确认的条目集合，供后续核对基线是否被改动。
                 "signed_requirement_ids": [item["id"] for item in spec["content"].get("requirements", [])],
             })
-            gate = self._gate(state, "G5", [("当前版本与范围已确认", True), ("无阻塞项", True)])
-            self._move(state, "DEV", "DEV-C", title="G5 通过并冻结需求基线", details={
+            gate = self._gate(state, "G5")
+            self._goto(state, "DEV", "DEV-C", title="G5 通过并冻结需求基线", details={
                 **details, "gate": gate, "baseline_id": baseline["id"],
             }, event_type="human.approved", **receipt)
         elif node == "DEV-A":
@@ -1009,6 +1129,27 @@ class WorkflowEngine:
                 "confirmation": decision, "review_id": self._latest(state, "implementation_review")["id"], "simulated": True,
             })
             self._move(state, "DEV", "DEV-A", "completed", title="原型交付已验收", details=details, event_type="run.completed", **receipt)
+
+    def _signoff_rest(self, state, note, receipt):
+        """契约 §5 O6：补签剩余条目，凑齐后才冻结完整基线并进 DEV。"""
+        pending = list(state.get("pending_requirements") or [])
+        if not pending:
+            raise WorkflowError("没有待补签的条目。", 409, "nothing_pending")
+        spec = self._latest(state, "specification")
+        decision = self._decision(state, "signoff_rest", note or "补签剩余条目",
+                                  artifact_id=(spec or {}).get("id"), scope="all")
+        decision["spec_version"] = spec["version"]
+        state["pending_requirements"] = []
+        baseline = self._artifact(state, "baseline", "已签收的需求基线", {
+            **deepcopy(spec["content"]), "source_id": spec["id"], "confirmation": decision,
+            "signed_requirement_ids": [item["id"] for item in spec["content"].get("requirements", [])],
+        })
+        state["baseline_id"] = baseline["id"]
+        gate = self._gate(state, "G5")
+        self._goto(state, "DEV", "DEV-C", title="补签完成，G5 通过并冻结需求基线", details={
+            "decision": decision, "gate": gate, "baseline_id": baseline["id"],
+            "signed": len(spec["content"].get("requirements") or []),
+        }, event_type="human.approved", **receipt)
 
     def _resolve_objection(self, state, objection_id, note, receipt):
         objection = next((item for item in state["objections"] if item["id"] == objection_id), None)
@@ -1084,12 +1225,14 @@ class WorkflowEngine:
                  for item in baseline["content"]["requirements"]]
         # 契约 §5 O5：编码必须产出可追溯的提交标识，
         # 后面的测试与评审都要引用同一个 commit_id，否则证据链断在实现阶段。
-        # 键集合严格是契约要求的 4 个；附加信息放在 requirements/commit_meta 里，不塞进 commit。
+        # 键集合严格是契约要求的 4 个。
+        # 注意 files 只记「这次提交对应哪些需求的产出」，不编造不存在的源文件路径——
+        # 演示模式下并没有真的往磁盘写代码，列 src/*.py 是误导。
         commit = {
             "id": f"C-{len(state.get('commits') or []) + 1}",
             "base": baseline["id"],
-            "files": [f"src/{item['requirement_id'].lower().replace('-', '_')}.py" for item in tasks],
-            "summary": f"实现已签收基线的 {len(tasks)} 条需求（模拟提交）",
+            "files": [f"{item['requirement_id']}（模拟产出，未写入磁盘）" for item in tasks],
+            "summary": f"覆盖 {len(tasks)} 条已签收需求的模拟提交（不生成真实代码）",
         }
         state.setdefault("commits", []).append(commit)
         # 提交与需求的对应关系单独存，便于追溯；不污染 commit 本身的字段集。

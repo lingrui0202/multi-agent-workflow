@@ -62,7 +62,6 @@ class GateBaselineTests(Asserts):
         """
         self.assert_no_literal_true_checks(Path(__file__).resolve().parents[2] / "workflow" / "rules.py")
 
-    @unittest.expectedFailure
     def test_no_literal_stamps_anywhere_in_workflow_package(self):
         """缺口：`engine.py` 还有 5 处 `("标签", True)`，见 `[REQ-TO-ORCH]` Issue 1。
 

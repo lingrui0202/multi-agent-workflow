@@ -139,7 +139,6 @@ class SeatPermissionTests(Asserts):
         decision = after["decisions"][-1]
         self.assertEqual(decision["scope"], "all", "签收/确认必须写明确认范围")
 
-    @unittest.expectedFailure
     def test_decision_records_real_actor_id(self):
         """缺口：`_decision()` 把 actor 写成中文串 `"本地主持人"`，身份追溯断在这里。
 
@@ -243,7 +242,6 @@ class PartialSignoffTests(Asserts):
         self.assertEqual(decision["scope"], "partial")
         self.assertEqual(decision["scope_items"], requirement_ids[:1])
 
-    @unittest.expectedFailure
     def test_partial_signoff_out_of_range_is_400_invalid_scope(self):
         """缺口：越界 `scope_items` 现在**不报错**，而是落进 G5 变红（O6 未落地）。
 
@@ -263,7 +261,6 @@ class PartialSignoffTests(Asserts):
                            scope="partial", scope_items=["REQ-99"])
         self.assertEqual((caught.exception.status, caught.exception.code), (400, "invalid_scope"))
 
-    @unittest.expectedFailure
     def test_partial_signoff_sets_partial_status_and_signoff_rest(self):
         """缺口：部分签收后 `status != "partial"`，`allowed_actions` 也没有 `signoff_rest`。
 

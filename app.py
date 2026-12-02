@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -105,6 +106,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return 200, {"status": "ok", **self.server.info}
         if method == "GET" and path == "/api/info":
             return 200, self.server.info
+        if method == "GET" and path == "/api/workflows":
+            # 作业三「可定制」：前端用它渲染流程选择器。
+            from workflow import workflows
+
+            return 200, workflows.catalog()
         if method == "GET" and path == "/api/actors":
             # 契约 §4：身份与席位目录，供界面切换身份演示越权拒绝。
             try:
@@ -118,7 +124,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             data = self._read_body()
             idea = self._text(data, "idea", 5000, required=True)
             title = self._text(data, "title", 120) or idea[:32]
-            return 201, engine.create_run(title=title, idea=idea)
+            template = self._text(data, "template", 40) or None
+            payload = {"title": title, "idea": idea, "template_id": template}
+            return 201, engine.create_run(**self._supported(engine.create_run, payload))
 
         parts = path.strip("/").split("/")
         if len(parts) < 3 or parts[:2] != ["api", "runs"]:
@@ -323,7 +331,18 @@ def main():
     provider = DeepSeekProvider() if with_key else DemoProvider()
     model_tiers = getattr(provider, "model_tiers", {})
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    engine = WorkflowEngine(RunStore(args.db), provider)
+    # 数据库文件为 0 字节（被清理/中断留下）会让每次请求都 OperationalError。
+    # 这种情况直接换一个可用文件名，而不是让整个工作台起不来。
+    db_path = args.db
+    if db_path.exists() and db_path.stat().st_size == 0:
+        backup = db_path.with_name(f"{db_path.name}.empty-{int(time.time())}")
+        try:
+            db_path.replace(backup)
+            print(f"检测到空数据库，已移到 {backup.name}，改为新建。", flush=True)
+        except OSError:
+            db_path = db_path.with_name(f"{db_path.stem}-{int(time.time())}{db_path.suffix}")
+            print(f"空数据库无法移动，改用 {db_path.name}。", flush=True)
+    engine = WorkflowEngine(RunStore(db_path), provider)
     with WorkbenchServer(args.port, engine, args.provider, model_tiers) as server:
         print(f"工作台 http://127.0.0.1:{server.server_port}  |  模型模式 {args.provider}", flush=True)
         try:

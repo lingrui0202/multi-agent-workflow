@@ -42,6 +42,7 @@ const state = {
   info: null, runs: [], run: null, replay: null, selectedEvent: null, eventFilter: 'all',
   view: 'workflow', busy: false, loaded: false, error: '', action: null, actionVersion: null, toastTimer: null,
   actor: 'host', actors: [], evidence: null, evidenceError: '',
+  workflows: [], workflowsDefault: '', template: '',
 };
 
 const root = document.querySelector('#main');
@@ -186,14 +187,31 @@ function renderActor() {
 }
 
 function runTitle(run, title = run.title || '工作流总览') {
+  const template = run.workflow || {};
+  // 把「这条运行用的是哪套流程」显式写出来——作业三要求流程可定制，
+  // 界面上必须看得出不同项目跑的是不同流程。
+  const flowBadge = template.id
+    ? badge(`流程 ${template.label || template.id}`, 'info')
+    : '';
   return `<header class="title-bar"><div><div class="eyebrow">${state.view === 'workflow' ? '运行概览' : escape(run.title || '当前运行')}</div><h1>${escape(title)}</h1></div>`
-    + `<div class="title-meta">${statusBadge(run.status)}${badge(`快照 v${run.version ?? '—'}`)}</div></header>`;
+    + `<div class="title-meta">${statusBadge(run.status)}${flowBadge}${badge(`快照 v${run.version ?? '—'}`)}</div></header>`;
+}
+
+function simulationNotice() {
+  // 诚实标注：交付阶段是模拟产物，不生成真实代码。
+  // 不写这一条，使用者会以为它产出了可运行的产品。
+  return `<aside class="sim-notice" role="note">
+    <strong>模拟执行模式</strong>
+    <span>编码 / 测试 / 评审为<em>模拟产物</em>，不会在磁盘上生成真实代码。本工作台演示的是
+    <em>流程可观测与可追溯</em>：每次派发、门禁判定、人工决定都能回查。</span>
+  </aside>`;
 }
 
 function runForm() {
   return `<form class="start-form" data-create-form><label>运行名称 <span>选填</span><input name="title" maxlength="100" placeholder="为本次工作取个名称"></label>`
-    + '<label>想法或需求 <span>必填</span><textarea name="idea" rows="4" maxlength="5000" required placeholder="写下目标、使用者以及已知限制。"></textarea></label>'
-    + `<p class="form-error" data-form-error role="alert" hidden></p><footer><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? '正在创建…' : '创建运行 ↗'}</button></footer></form>`;
+    + '<label>设计规格 Design Spec <span>必填</span><textarea name="idea" rows="5" maxlength="5000" required placeholder="描述要做什么产品、给谁用、有哪些明确限制。例如：校园交易平台——学生发布闲置、按分类搜索、线上下单、校内自提。"></textarea></label>'
+    + `<p class="muted-text">创建后按默认样板流程推进；想换流程请用「新建工作流」并选模板。</p>`
+    + `<p class="form-error" data-form-error role="alert" hidden></p><footer><button class="button" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? '正在创建…' : '创建工作流 ↗'}</button></footer></form>`;
 }
 
 function home() {
@@ -208,12 +226,16 @@ function home() {
 
 function allPhaseCards(run) {
   const known = new Map(array(run.phases).map(phase => [phase.id, phase]));
-  return `<section class="phase-panel panel" aria-label="阶段轨迹"><header class="panel-head"><h2>阶段轨迹</h2>${badge(`${phaseName(run.stage)} · ${run.node || '—'}`, 'info')}</header><div class="phase-rail">${phases.map(([id, label, nodes]) => {
+  // 流程模板裁掉的阶段要显示「本流程跳过」，不能假装它也是待执行的。
+  const active = array(run.workflow?.stages);
+  return `<section class="phase-panel panel" aria-label="阶段轨迹"><header class="panel-head"><h2>阶段轨迹</h2>${badge(`${phaseName(run.stage)} · ${run.node || '—'}`, 'info')}${run.workflow?.label ? badge(escape(run.workflow.label), '') : ''}</header><div class="phase-rail">${phases.map(([id, label, nodes]) => {
     const record = known.get(id);
     const current = id === run.stage;
     const done = ['done','completed','passed','complete','success'].includes(record?.status);
-    return `<div class="phase-card ${current ? 'current' : done ? 'done' : ''}" ${current ? 'aria-current="step"' : ''}>`
-      + `<span class="phase-id">${id} · ${nodes}</span><strong>${escape(record?.label || label)}</strong><small>${escape(current ? statusText(run.status) : done ? '已通过' : record?.status ? statusText(record.status) : '未开始')}</small></div>`;
+    const off = active.length > 0 && !active.includes(id);
+    const stateText = off ? '本流程跳过' : current ? statusText(run.status) : done ? '已通过' : record?.status ? statusText(record.status) : '未开始';
+    return `<div class="phase-card ${current ? 'current' : done ? 'done' : ''} ${off ? 'phase-skipped' : ''}" ${current ? 'aria-current="step"' : ''}>`
+      + `<span class="phase-id">${id} · ${nodes}</span><strong>${escape(record?.label || label)}</strong><small>${escape(stateText)}</small></div>`;
   }).join('')}</div></section>`;
 }
 
@@ -257,6 +279,155 @@ function usagePanel(run) {
 
 function newestEvents(run, count) { return [...array(run.events)].sort((a,b) => Number(b.seq) - Number(a.seq)).slice(0, count); }
 
+/**
+ * 任务依赖图（DAG）。作业三要求「编排器生成任务编排，并可视化出来」——
+ * 卡片列表看不出「谁依赖谁」，这里用分层排版 + 连线把它画出来。
+ *
+ * 分层规则：任务的层号 = 前置任务最大层号 + 1。同层横排，依赖用 SVG 折线连接。
+ * 纯 SVG，无第三方库。
+ */
+function taskGraph(run) {
+  const tasks = array(run.work_plan);
+  if (!tasks.length) return '';
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const level = new Map();
+  const resolving = new Set();
+  const levelOf = id => {
+    if (level.has(id)) return level.get(id);
+    if (resolving.has(id)) return 0; // 理论上不会成环（引擎已校验），防御一下
+    resolving.add(id);
+    const task = byId.get(id);
+    const deps = array(task?.depends_on).filter(dep => byId.has(dep));
+    const value = deps.length ? Math.max(...deps.map(levelOf)) + 1 : 0;
+    resolving.delete(id);
+    level.set(id, value);
+    return value;
+  };
+  for (const task of tasks) levelOf(task.id);
+
+  const tiers = [];
+  for (const task of tasks) {
+    const row = level.get(task.id) || 0;
+    (tiers[row] = tiers[row] || []).push(task);
+  }
+
+  const NODE_W = 176, NODE_H = 74, GAP_X = 34, GAP_Y = 46, PAD = 16;
+  const columns = Math.max(...tiers.map(row => row.length));
+  const width = PAD * 2 + columns * NODE_W + (columns - 1) * GAP_X;
+  const height = PAD * 2 + tiers.length * NODE_H + (tiers.length - 1) * GAP_Y;
+
+  const position = new Map();
+  tiers.forEach((row, rowIndex) => {
+    const rowWidth = row.length * NODE_W + (row.length - 1) * GAP_X;
+    const startX = (width - rowWidth) / 2;
+    row.forEach((task, columnIndex) => {
+      position.set(task.id, {
+        x: startX + columnIndex * (NODE_W + GAP_X),
+        y: PAD + rowIndex * (NODE_H + GAP_Y),
+      });
+    });
+  });
+
+  const edges = [];
+  for (const task of tasks) {
+    const to = position.get(task.id);
+    for (const dep of array(task.depends_on)) {
+      const from = position.get(dep);
+      if (!from || !to) continue;
+      const x1 = from.x + NODE_W / 2;
+      const y1 = from.y + NODE_H;
+      const x2 = to.x + NODE_W / 2;
+      const y2 = to.y;
+      const mid = (y1 + y2) / 2;
+      edges.push(`<path class="dag-edge" d="M${x1},${y1} C${x1},${mid} ${x2},${mid} ${x2},${y2}" marker-end="url(#arrow)"/>`);
+    }
+  }
+
+  const nodes = tasks.map(task => {
+    const spot = position.get(task.id);
+    const tone = task.difficulty === 'high' ? 'high' : task.difficulty === 'medium' ? 'mid' : 'low';
+    return `<g class="dag-node ${tone}" transform="translate(${spot.x},${spot.y})">`
+      + `<rect width="${NODE_W}" height="${NODE_H}" rx="10"/>`
+      + `<text class="dag-id" x="12" y="22">${escape(task.id)}</text>`
+      + `<text class="dag-tier" x="${NODE_W - 12}" y="22" text-anchor="end">${escape(difficultyNames[task.difficulty] || task.difficulty || '')}</text>`
+      + `<text class="dag-title" x="12" y="44">${escape(clip(task.title || task.id, 13))}</text>`
+      + `<text class="dag-role" x="12" y="62">${escape(clip(roleName(task.role), 14))}</text>`
+      + `</g>`;
+  }).join('');
+
+  return `<section class="panel dag-panel"><header class="panel-head"><h2>任务依赖图</h2>${badge(`${tasks.length} 个任务 · ${edges.length} 条依赖`, 'info')}</header>`
+    + `<div class="dag-scroll"><svg class="dag" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="任务依赖图">`
+    + `<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`
+    + `<path d="M0,0 L10,5 L0,10 z" class="dag-arrow-head"/></marker></defs>`
+    + edges.join('') + nodes + `</svg></div></section>`;
+}
+
+function clip(text, limit) {
+  const value = String(text ?? '');
+  return value.length > limit ? `${value.slice(0, limit)}…` : value;
+}
+
+/**
+ * 门禁可视化：每道门禁一个横条，宽度 = 通过项 / 总项。
+ * 一眼能看出「哪道门卡住了、卡几项」，比纯文字列表直观。
+ */
+function gateOverview(run) {
+  const gates = array(run.gates);
+  if (!gates.length) return '';
+  // 同一道门可能算过多次（重试/重开讨论），只显示每道门最近一次。
+  const latest = new Map();
+  for (const gate of gates) latest.set(gate.id, gate);
+  const rows = [...latest.values()].map(gate => {
+    const checks = array(gate.checks);
+    const passed = checks.filter(item => item.passed).length;
+    const total = checks.length || 1;
+    const ratio = Math.round((passed / total) * 100);
+    const tone = gate.passed ? 'ok' : gate.verdict === 'waiting' ? 'wait' : 'bad';
+    const failed = checks.filter(item => !item.passed);
+    return `<li class="gate-bar ${tone}">
+      <div class="gate-bar-head"><strong>${escape(gate.id)}</strong>
+        <span class="gate-bar-count">${passed}/${total} 项通过</span>
+        <span class="gate-bar-verdict">${gate.passed ? '通过' : gate.verdict === 'waiting' ? '等待' : '阻塞'}</span></div>
+      <div class="gate-bar-track"><div class="gate-bar-fill" style="width:${ratio}%"></div></div>
+      ${failed.length ? `<p class="gate-bar-note">未通过：${escape(failed.map(item => item.id || item.label).join('、'))}</p>` : ''}
+    </li>`;
+  }).join('');
+  return `<section class="panel"><header class="panel-head"><h2>门禁总览</h2>${badge(`${latest.size} 道门禁`, 'info')}</header><ul class="gate-bars">${rows}</ul></section>`;
+}
+
+/**
+ * 执行时间线：把事件按阶段分组，画成一条带节点的时间轴。
+ * 让人看到「哪些步骤花了尝试、哪里失败过、人工卡在哪」。
+ */
+function executionTimeline(run) {
+  const events = array(run.events);
+  if (!events.length) return '';
+  const marks = events.filter(event =>
+    ['node.started', 'node.completed', 'node.failed', 'node.blocked', 'gate.checked',
+     'human.approved', 'human.returned', 'agent.absent', 'agent.timeout', 'run.completed',
+     'run.forked', 'budget.exceeded'].includes(event.type));
+  const shown = marks.slice(-18);
+  const toneOf = event => {
+    if (/failed|timeout|absent/.test(event.type)) return 'bad';
+    if (/blocked/.test(event.type)) return 'bad';
+    if (/human/.test(event.type)) return 'wait';
+    if (/gate/.test(event.type)) return 'gate';
+    if (/completed/.test(event.type)) return 'ok';
+    return '';
+  };
+  const items = shown.map((event, index) => {
+    const current = state.selectedEvent && String(event.seq) === String(state.selectedEvent);
+    return `<li class="timeline-item ${toneOf(event)} ${current ? 'current' : ''}">`
+      + `<button type="button" class="timeline-dot" data-event="${escape(event.seq)}" title="${escape(event.title || event.type)}"></button>`
+      + `<div class="timeline-body"><span class="timeline-seq">#${escape(event.seq)}</span>`
+      + `<strong>${escape(clip(event.title || event.type, 22))}</strong>`
+      + `<small>${escape(event.node || event.stage || '')} · ${escape(date(event.timestamp))}</small></div></li>`;
+  }).join('');
+  return `<section class="panel"><header class="panel-head"><h2>执行时间线</h2>`
+    + `${badge(`最近 ${shown.length} / ${events.length} 条`, 'info')}</header>`
+    + `<div class="timeline-scroll"><ol class="timeline">${items}</ol></div></section>`;
+}
+
 function workPlan(run) {
   const tasks = array(run.work_plan);
   if (!tasks.length) return panel('任务拆解与编排', blank('完成议题整理后显示任务、前置关系和模型分层。'));
@@ -275,10 +446,13 @@ function workPlan(run) {
 function runOverview(run) {
   const recent = newestEvents(run, 5);
   const attempts = [...array(run.attempts)].reverse().slice(0, 5);
-  return runTitle(run) + allPhaseCards(run)
+  return runTitle(run) + simulationNotice() + allPhaseCards(run)
     + `<div class="run-grid"><div class="stack">${panel('当前执行', details([['阶段', phaseName(run.stage)], ['节点', `${run.node || ''} ${run.node_label || nodeName(run.node)}`], ['运行编号', run.id], ['更新时间', date(run.updated_at)]]) + waitingBox(run) + actionButtons(run))}`
     + workPlan(run)
-    + `${panel('输入需求', `<p class="idea">${escape(run.idea || '暂无需求文本。')}</p>`)}`
+    + taskGraph(run)
+    + gateOverview(run)
+    + executionTimeline(run)
+    + `${panel('设计规格（输入）', `<p class="idea">${escape(run.idea || '暂无规格文本。')}</p>`, run.workflow?.label ? badge(`流程 ${run.workflow.label}`, 'info') : '')}`
     + `${panel('最近事件', recent.length ? `<ul class="run-logs">${recent.map(e => `<li><div><strong>${escape(e.title || e.type)}</strong><small>${escape(date(e.timestamp))}</small></div><small>${escape(e.node || e.stage || '运行')}</small></li>`).join('')}</ul>` : blank('暂无执行事件。'), '<button class="text-button" data-go="trace" type="button">打开运行记录 ↗</button>')}</div>`
     + `<aside class="stack">${usagePanel(run)}${panel('执行尝试', attempts.length ? `<ul class="run-logs">${attempts.map(attempt => `<li><div><strong>${escape(roleName(attempt.role))}</strong>${statusBadge(attempt.status)}</div><small>${escape(attempt.node || '')}${attempt.model ? ` · ${escape(attempt.model)}` : ''}</small></li>`).join('')}</ul>` : blank('模型及工具启动后显示尝试。'))}</aside></div>`;
 }
@@ -460,8 +634,14 @@ function render() {
 
 async function load() {
   state.error = '';
-  const responses = await Promise.allSettled([api('/api/info'), api('/api/runs')]);
+  const responses = await Promise.allSettled([api('/api/info'), api('/api/runs'), api('/api/workflows')]);
   if (responses[0].status === 'fulfilled') state.info = responses[0].value;
+  // 流程模板拉不到时不影响主流程，只是选择器会提示用默认流程。
+  if (responses[2].status === 'fulfilled') {
+    state.workflows = array(responses[2].value.templates);
+    state.workflowsDefault = responses[2].value.default || '';
+    if (!state.template) state.template = state.workflowsDefault;
+  }
   if (responses[1].status === 'fulfilled') {
     state.runs = array(responses[1].value.runs);
     const selectedId = state.run?.id || state.runs[0]?.id;
@@ -502,14 +682,17 @@ async function createRun(form) {
   const values = new FormData(form);
   const title = String(values.get('title') || '').trim();
   const idea = String(values.get('idea') || '').trim();
-  if (!idea) { formError(form, '请填写想法或需求。'); return; }
+  const template = String(values.get('template') || state.template || '').trim();
+  if (!idea) { formError(form, '请填写设计规格。'); return; }
   formError(form, '');
   const submit = form.querySelector('[type=submit]');
   submit.disabled = true;
   submit.textContent = '正在创建…';
   state.busy = true;
   try {
-    syncRun(unwrap(await api('/api/runs', { method: 'POST', body: JSON.stringify({ title, idea }) })));
+    const body = { title, idea };
+    if (template) body.template = template;
+    syncRun(unwrap(await api('/api/runs', { method: 'POST', body: JSON.stringify(body) })));
     state.replay = null;
     state.selectedEvent = null;
     state.eventFilter = 'all';
@@ -531,7 +714,41 @@ async function createRun(form) {
 function showNewRun() {
   if (state.busy) return;
   formError(document.querySelector('#new-run-form'), '');
+  renderTemplatePicker();
   newRunDialog.showModal();
+}
+
+/**
+ * 流程模板选择器。作业三要求「同一套 workflow 能在不同项目类型下用」，
+ * 这里让人显式选流程，而不是所有项目都跑同一条线。
+ */
+function renderTemplatePicker() {
+  const box = document.querySelector('#template-options');
+  if (!box) return;
+  const templates = array(state.workflows);
+  if (!templates.length) {
+    box.innerHTML = '<p class="muted-text">流程模板尚未读取到，将使用默认流程。</p>';
+    return;
+  }
+  const current = state.template || state.workflowsDefault || templates[0].id;
+  state.template = current;
+  box.innerHTML = templates.map(item => {
+    const checked = item.id === current;
+    const stages = array(item.stages).map(id => phaseShort(id)).join(' → ');
+    return `<label class="template-option ${checked ? 'selected' : ''}" data-template-option="${escape(item.id)}">
+      <input type="radio" name="template" value="${escape(item.id)}" ${checked ? 'checked' : ''}>
+      <span class="template-body">
+        <strong>${escape(item.label)}</strong>
+        <small class="template-stages">${escape(stages)}</small>
+        <small class="template-summary">${escape(item.summary || '')}</small>
+      </span>
+    </label>`;
+  }).join('');
+}
+
+function phaseShort(id) {
+  const found = phases.find(([key]) => key === id);
+  return found ? found[1] : id;
 }
 
 const describedActions = new Set(['approve', 'return', 'resolve_objection', 'cancel', 'reject', 'request_changes', 'deliver']);
@@ -635,6 +852,17 @@ for (const dialog of [newRunDialog, actionDialog]) {
   dialog.addEventListener('cancel', event => { if (state.busy) event.preventDefault(); });
 }
 document.querySelector('#new-run-form').addEventListener('submit', event => { event.preventDefault(); createRun(event.currentTarget); });
+// 模板选择：点哪张卡就把它的 id 记到 state，表单提交时一起带上。
+document.querySelector('#template-options').addEventListener('click', event => {
+  const card = event.target.closest('[data-template-option]');
+  if (!card) return;
+  state.template = card.dataset.templateOption;
+  for (const option of document.querySelectorAll('#template-options [data-template-option]')) {
+    option.classList.toggle('selected', option === card);
+    const radio = option.querySelector('input[type=radio]');
+    if (radio) radio.checked = option === card;
+  }
+});
 actionForm.addEventListener('submit', event => { event.preventDefault(); applyAction(state.action, actionForm); });
 root.addEventListener('submit', event => {
   if (event.target.matches('[data-create-form]')) { event.preventDefault(); createRun(event.target); }
@@ -672,4 +900,8 @@ async function loadEvidence(runId) {
   }
 }
 
-load();
+load().then(() => {
+  // 便于演示与截图：带 ?new=1 打开时自动弹出「新建工作流」，
+  // 这样分享一个链接就能让人直接看到输入规格与流程模板选择。
+  if (new URLSearchParams(window.location.search).has('new')) showNewRun();
+});

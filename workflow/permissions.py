@@ -274,6 +274,9 @@ def _state_actions(state):
         return ["retry", "cancel"]
     if status == "waiting_human":
         return ["approve", "return", "pause", "cancel"]
+    if status == "partial":
+        # 契约 §5 O6：部分签收后只能补签或退回。
+        return ["signoff_rest", "return", "pause", "cancel"]
     if status == "blocked":
         actions = ["return", "pause", "cancel"]
         rounds = state.get("round")
