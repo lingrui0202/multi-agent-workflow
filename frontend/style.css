@@ -273,3 +273,25 @@ pre { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; overflow:
   .event-entry { grid-template-columns: 4ch minmax(0,1fr); }
   .event-entry > small { grid-column: 2; }
 }
+
+/* 契约 §3/§5：门禁逐项证据 + 立场矩阵 + 身份标识 */
+.actor-box { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2, #4b5b54); }
+.actor-label { padding: 4px 10px; border-radius: 999px; background: rgba(24,52,42,.08); font-weight: 600; }
+.actor-readonly { color: #8a6d3b; }
+.gate .check-list li { padding: 8px 0; border-bottom: 1px dashed rgba(0,0,0,.08); }
+.gate .check-list li:last-child { border-bottom: 0; }
+.gate .check-list .row-meta { display: flex; gap: 6px; align-items: center; margin-bottom: 4px; }
+.check-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #6b7c74; }
+.evidence { margin: 4px 0 0; font-size: 12px; line-height: 1.6; color: #4b5b54; background: rgba(24,52,42,.04); padding: 6px 8px; border-radius: 6px; }
+.gate-blocking { color: #9a3b2f; font-size: 12px; margin: 8px 0 0; }
+.gate-next { color: #4b5b54; font-size: 12px; margin: 4px 0 0; }
+.stance-matrix { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 12px; }
+.stance-matrix caption { text-align: left; font-size: 11px; color: #6b7c74; padding-bottom: 6px; }
+.stance-matrix th, .stance-matrix td { border: 1px solid rgba(0,0,0,.08); padding: 6px 8px; text-align: center; }
+.stance-matrix th { background: rgba(24,52,42,.05); font-weight: 600; }
+.stance-matrix td.good { background: rgba(45,122,86,.14); }
+.stance-matrix td.warn { background: rgba(196,148,44,.16); }
+.stance-matrix td.bad { background: rgba(154,59,47,.14); }
+.stance-matrix td.seat-absent { color: #98a39e; font-style: italic; }
+.evidence-chain { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.evidence-chain span { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: rgba(24,52,42,.07); color: #4b5b54; }

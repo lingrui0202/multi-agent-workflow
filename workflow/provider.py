@@ -275,7 +275,17 @@ def _demo_data(role: str, payload: dict) -> dict:
     if kind == "synthesis":
         return {"summary": f"汇总“{goal}”的共同方向", "decisions": ["依据已公开的观点及主持人决定确定工作范围"]}
     if kind == "plan":
-        return {"title": goal, "scope": "按已确认的核心目标划定首阶段交付范围。", "approach": "先确认对象与依赖，再完成核心流程和独立验证。", "resources": "按当前版本的职责和运行预算调度。", "risks": ["输入变化可能使上游决定失效", "关键依赖缺失时需要等待处理"], "validation": ["逐项核对核心目标与交付物", "验证异常路径和签收条件"]}
+        candidates = payload.get("candidates") or []
+        kept = [item.get("id") for item in candidates if isinstance(item, dict) and item.get("id")]
+        kept_text = "、".join(kept[:2]) if kept else "C-1、C-2"
+        dropped = kept[2] if len(kept) > 2 else "其余候选"
+        # 契约 §3 G2：approach 必须说明保留/放弃了哪些候选方向及理由，否则 G2 不该放行。
+        return {"title": goal, "scope": "按已确认的核心目标划定首阶段交付范围。",
+                "approach": f"保留 {kept_text} 作为首阶段主线，放弃 {dropped} 的并行推进，"
+                            f"理由是首阶段资源只够支撑一条主链，并行会让依赖汇合点无法验收。",
+                "resources": "按当前版本的职责和运行预算调度。",
+                "risks": ["输入变化可能使上游决定失效", "关键依赖缺失时需要等待处理"],
+                "validation": ["逐项核对核心目标与交付物", "验证异常路径和签收条件"]}
     if kind == "evaluation":
         reason, scores = {
             "product": ("方案覆盖核心目标，分期有助于控制首轮范围。", (5, 4, 4, 3, 4)),

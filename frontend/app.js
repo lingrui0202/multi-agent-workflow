@@ -41,6 +41,7 @@ const actions = {
 const state = {
   info: null, runs: [], run: null, replay: null, selectedEvent: null, eventFilter: 'all',
   view: 'workflow', busy: false, loaded: false, error: '', action: null, actionVersion: null, toastTimer: null,
+  actor: 'host', actors: [], evidence: null, evidenceError: '',
 };
 
 const root = document.querySelector('#main');
@@ -108,7 +109,8 @@ function apiRun(id) { return `/api/runs/${encodeURIComponent(id)}`; }
 
 async function api(path, options = {}) {
   const response = await fetch(path, { cache: 'no-store', ...options, headers: {
-    Accept: 'application/json', ...(options.body && { 'Content-Type': 'application/json' }), ...options.headers,
+    Accept: 'application/json', 'X-Actor': state.actor,
+    ...(options.body && { 'Content-Type': 'application/json' }), ...options.headers,
   } });
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
@@ -170,6 +172,17 @@ function renderSide() {
   }).join('') : `<p class="sidebar-empty">${state.loaded ? '暂无运行' : '正在读取运行记录'}</p>`;
   document.querySelector('#breadcrumb').textContent = views[state.view];
   showProvider();
+  renderActor();
+}
+
+function renderActor() {
+  // 契约 §4：身份决定可用能力。切到非主持人身份后，越权操作应被后端 403 拒绝。
+  const box = document.querySelector('#actor-select');
+  if (!box) return;
+  const current = state.actor;
+  const label = state.actors.find(item => (item.id || item) === current)?.name || current;
+  box.innerHTML = `<span class="actor-label" title="当前身份">${escape(label)}</span>`
+    + (state.replay ? '<span class="actor-readonly">只读回放</span>' : '');
 }
 
 function runTitle(run, title = run.title || '工作流总览') {
@@ -274,10 +287,51 @@ function gateList(gates) {
   if (!gates.length) return blank('门禁计算后显示逐项结果与依据。');
   return gates.slice().reverse().map(gate => {
     const title = `${gate.id || '门禁'}${gate.node ? ` · ${gate.node}` : ''}`;
-    return `<details class="artifact" ${gate === gates.at(-1) ? 'open' : ''}><summary>${escape(title)} ${gate.passed === true ? badge('通过', 'good') : gate.passed === false ? badge('未通过', 'warn') : badge('待检查')}</summary>`
-      + (gate.seat_count ? details([['有效赞同', `${gate.support_count} / ${gate.seat_count} 席`], ['目标比例', `${Math.round(gate.threshold * 100)}%`]]) : '')
-      + `<ul class="check-list">${array(gate.checks).map(check => `<li><span>${escape(check.label || check.name || '检查项')}</span>${badge(check.passed === true ? '通过' : check.passed === false ? '未通过' : '待核验', check.passed === true ? 'good' : check.passed === false ? 'warn' : '')}</li>`).join('')}</ul></details>`;
+    const ruleVersion = gate.rule_version ? `规则 ${gate.rule_version}` : '';
+    // 契约 §3：每道门禁必须逐项给出 evidence；旧数据只有 {label, passed} 也要能显示。
+    const checks = array(gate.checks).map(check => {
+      const id = check.id || check.name || check.label || '检查项';
+      const label = check.label || check.name || id;
+      const evidence = check.evidence || check.detail || '';
+      const kindLabel = ({ fact: '事实', ratio: '比例', count: '计数', reference: '引用', permission: '权限' })[check.kind] || '';
+      return `<li class="${check.passed === true ? 'ok' : check.passed === false ? 'bad' : ''}">`
+        + `<div class="row-meta"><span class="check-id">${escape(id)}</span>${kindLabel ? badge(kindLabel) : ''}`
+        + `${badge(check.passed === true ? '通过' : check.passed === false ? '未通过' : '待核验', check.passed === true ? 'good' : check.passed === false ? 'warn' : '')}</div>`
+        + `<strong>${escape(label)}</strong>`
+        + (evidence ? `<p class="evidence">${escape(evidence)}</p>` : '')
+        + `</li>`;
+    }).join('');
+    const blocking = array(gate.blocking);
+    const nextActions = array(gate.next_actions);
+    return `<details class="artifact gate ${gate.passed === true ? 'passed' : 'failed'}" ${gate === gates.at(-1) ? 'open' : ''}>`
+      + `<summary>${escape(title)} ${gate.passed === true ? badge('通过', 'good') : gate.verdict === 'blocked' ? badge('阻塞', 'warn') : gate.verdict === 'waiting' ? badge('等待', 'warn') : badge('未通过', 'warn')}`
+      + `${ruleVersion ? `<small>${escape(ruleVersion)}</small>` : ''}</summary>`
+      + (gate.seat_count ? details([['有效赞同', `${gate.support_count} / ${gate.seat_count} 席`], ['目标比例', `${Math.round((gate.threshold || 0) * 100)}%`]]) : '')
+      + `<ul class="check-list">${checks}</ul>`
+      + (blocking.length ? `<p class="gate-blocking">阻塞：${escape(blocking.join('、'))}</p>` : '')
+      + (nextActions.length ? `<p class="gate-next">下一步：${escape(nextActions.join('；'))}</p>` : '')
+      + `</details>`;
   }).join('');
+}
+
+function stanceMatrix(run) {
+  // 契约 §5：立场矩阵按「方案版本 × 参评席位」展示，有条件赞同与缺席都不计入有效赞同。
+  const seats = ['product', 'technology', 'evidence', 'challenger'];
+  const stances = array(run.stances);
+  const rounds = [...new Set(stances.map(item => item.round || 1))].sort((a, b) => b - a);
+  const glyph = { support: '赞同', conditional: '有条件', oppose: '反对' };
+  const tone = { support: 'good', conditional: 'warn', oppose: 'bad' };
+  if (!stances.length) return blank('结构化质询完成后显示各席位在每轮的立场。');
+  const header = `<tr><th>席位</th>${rounds.map(r => `<th>第 ${r} 轮</th>`).join('')}</tr>`;
+  const rows = seats.map(seat => {
+    const cells = rounds.map(round => {
+      const found = stances.find(item => item.role === seat && (item.round || 1) === round);
+      if (!found) return `<td class="seat-absent">未表态</td>`;
+      return `<td class="${tone[found.stance] || ''}" title="${escape(found.rationale || '')}">${escape(glyph[found.stance] || found.stance || '—')}</td>`;
+    }).join('');
+    return `<tr><th>${escape(roleName(seat))}</th>${cells}</tr>`;
+  }).join('');
+  return `<table class="stance-matrix"><caption>方案版本 v${escape(run.version)} · 第 ${escape(run.round || 1)} 轮讨论</caption><thead>${header}</thead><tbody>${rows}</tbody></table>`;
 }
 
 function discussionMap(run) {
@@ -312,6 +366,7 @@ function runDiscussion(run) {
     + `${panel('异议与分流', objections.length ? `<ul class="body-list">${objections.map(item => `<li><div class="row-meta">${badge(item.id)}${badge(({ fact:'事实', value:'价值', tradeoff:'权衡' })[item.type] || item.type || '异议')}${statusBadge(item.status)}${item.blocking && item.status !== 'resolved' ? badge('阻塞', 'warn') : ''}</div>`
       + `<strong>${escape(item.summary || '待处理异议')}</strong>${item.claim_id ? `<p class="muted-text">关联观点 ${escape(item.claim_id)}</p>` : ''}${item.resolution ? `<p class="artifact-content">${escape(item.resolution)}</p>` : ''}${canResolve && resolvable(item) ? `<button class="text-button" data-action="resolve_objection" data-objection="${escape(item.id)}" type="button" ${state.busy ? 'disabled' : ''}>处理这条异议 ↗</button>` : ''}</li>`).join('')}</ul>` : blank('暂无已登记的异议。'))}</div>`
     + `<aside class="stack">${panel('G1 收敛门禁', gateList(gates) + (run.stage === 'S1' ? waitingBox(run) + actionButtons(run) : ''), run.round && run.max_rounds ? badge(`讨论轮次 ${run.round} / ${run.max_rounds}`) : '')}`
+    + `${panel('立场矩阵', stanceMatrix(run))}`
     + `${panel('立场记录', stances.length ? `<ul class="body-list">${stances.slice().reverse().map(stance => `<li><div class="row-meta"><strong>${escape(roleName(stance.role))}</strong>${badge(({ support:'赞同', conditional:'有条件赞同', oppose:'反对' })[stance.stance] || stance.stance || '待表态', stance.stance === 'support' ? 'good' : 'warn')}${stance.round ? badge(`第 ${stance.round} 轮`) : ''}</div><p class="muted-text">${escape(stance.rationale || '')}</p></li>`).join('')}</ul>` : blank('结构化质询完成后显示各席位立场。'))}</aside></div>`;
 }
 
@@ -342,6 +397,38 @@ function artifactList(artifacts, missing) {
   return artifacts.length ? artifacts.map(item => `<details class="artifact"><summary>${escape(item.title || item.kind || item.id || '过程产物')}<small>${escape([item.node, item.version == null ? '' : `v${item.version}`].filter(Boolean).join(' · '))}</small></summary>${showObject(item.content)}</details>`).join('') : blank(missing);
 }
 
+function evidencePanel(run) {
+  // 契约 §6：/evidence 是「从交付反查需求」的唯一出口。
+  // 模块未就绪（501）时优雅降级，不白屏。
+  const rows = array(state.evidence?.requirements);
+  const head = `<div class="action-row"><button type="button" class="text-button" data-evidence="${escape(run.id)}" ${state.busy ? 'disabled' : ''}>`
+    + `${state.evidence ? '重新读取证据链' : '读取证据链 ↗'}</button>`
+    + (state.evidence?.complete === false ? badge(`存在 ${array(state.evidence.gaps).length} 处缺口`, 'warn') : '')
+    + (state.evidence?.complete === true ? badge('证据完整', 'good') : '') + `</div>`;
+  if (state.evidenceError) {
+    return panel('需求到交付的追溯', head + `<p class="muted-text">${escape(state.evidenceError)}</p>`);
+  }
+  if (!state.evidence) {
+    return panel('需求到交付的追溯', head + blank('点击读取证据链，查看每条需求追到了哪些观点、提案、测试与评审。'));
+  }
+  if (!rows.length) return panel('需求到交付的追溯', head + blank('当前版本还没有需求条目。'));
+  const body = rows.map(row => {
+    const chain = [
+      ['观点', row.claims], ['提案', row.proposals], ['候选', row.candidates],
+      ['提交', row.commit ? [row.commit] : []], ['测试', row.tests], ['评审', row.reviews],
+    ].filter(([, list]) => array(list).length);
+    return `<li><div class="row-meta">${badge(row.id || '需求')}${row.source_id ? badge(`来源 ${row.source_id}`) : ''}</div>`
+      + `<strong>${escape(row.title || '')}</strong>`
+      + (row.acceptance ? `<p class="muted-text">验收：${escape(row.acceptance)}</p>` : '')
+      + `<div class="evidence-chain">${chain.map(([label, list]) => `<span>${escape(label)} ${escape(array(list).join('、'))}</span>`).join('')}</div>`
+      + `</li>`;
+  }).join('');
+  const broken = array(state.evidence.broken);
+  return panel('需求到交付的追溯', head + `<ul class="body-list">${body}</ul>`
+    + (broken.length ? `<p class="gate-blocking">断链：${escape(broken.join('、'))}</p>` : ''),
+    badge(`${rows.length} 条需求`));
+}
+
 function runDelivery(run) {
   const artifacts = [...array(run.artifacts)].reverse();
   const isImplementation = item => /^DEV-/.test(item.node || '');
@@ -350,9 +437,10 @@ function runDelivery(run) {
   const others = artifacts.filter(item => !demands.includes(item) && !isImplementation(item));
   return runTitle(run, '需求与交付')
     + `<div class="run-grid"><div class="stack">${panel('需求规格与验收条件', artifactList(demands,'需求 Agent 生成规格后显示原始版本及条目。'))}`
+    + evidencePanel(run)
     + `${panel('编码、测试、评审', artifactList(artifacts.filter(isImplementation),'需求签收后，执行产物会随实现步骤登记。'))}`
     + `${panel('前序过程产物', artifactList(others,'暂无可查看的前序产物。'))}</div><aside class="stack">`
-    + `${panel('需求签收与交付验收', (decisions.length ? `<ul class="body-list">${decisions.slice().reverse().map(item => `<li><div class="row-meta">${badge(item.node === 'N15' ? '需求签收' : '交付验收')}${badge(actions[item.action] || item.action || '人工决定')}</div><p class="artifact-content">${escape(item.note || '已登记')}</p><small>${escape(date(item.timestamp))}</small></li>`).join('')}</ul>` : blank('当前版本暂无需求签收或交付验收记录。')) + (['S5','DEV'].includes(run.stage) ? waitingBox(run) + actionButtons(run) : ''))}`
+    + `${panel('需求签收与交付验收', (decisions.length ? `<ul class="body-list">${decisions.slice().reverse().map(item => `<li><div class="row-meta">${badge(item.node === 'N15' ? '需求签收' : '交付验收')}${badge(actions[item.action] || item.action || '人工决定')}${item.scope ? badge(`范围 ${item.scope}`) : ''}</div><p class="artifact-content">${escape(item.note || '已登记')}</p><small>${escape(date(item.timestamp))}</small></li>`).join('')}</ul>` : blank('当前版本暂无需求签收或交付验收记录。')) + (['S5','DEV'].includes(run.stage) ? waitingBox(run) + actionButtons(run) : ''))}`
     + `${panel('判定明细', gateList(array(run.gates)))}</aside></div>`;
 }
 
@@ -563,6 +651,25 @@ root.addEventListener('click', event => {
   if (button.dataset.replay) replayTo(button.dataset.replay);
   if (button.dataset.filter) { state.eventFilter = button.dataset.filter; state.selectedEvent = null; render(); }
   if (button.dataset.event) { state.selectedEvent = button.dataset.event; render(); }
+  if (button.dataset.evidence) loadEvidence(button.dataset.evidence);
 });
+
+async function loadEvidence(runId) {
+  // 契约 §6：接口可能返回 501（TRACE 未就绪）或 409（存在缺口），都要优雅降级。
+  state.busy = true;
+  state.evidenceError = '';
+  render();
+  try {
+    state.evidence = await api(`/api/runs/${encodeURIComponent(runId)}/evidence`);
+  } catch (error) {
+    state.evidence = null;
+    state.evidenceError = error.status === 501
+      ? '该接口尚未接入（证据索引模块）。'
+      : error.status === 409 ? `证据链不完整：${error.message}` : `读取失败：${error.message}`;
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
 
 load();
